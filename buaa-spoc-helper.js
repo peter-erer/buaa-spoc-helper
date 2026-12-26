@@ -1974,6 +1974,48 @@
     }
   }
 
+  // Bound parallel requests and finish reading images before PptxGenJS writes the file.
+  async function loadSlideImages(urls) {
+    let cursor = 0;
+    let failed = 0;
+    let completed = 0;
+    async function worker() {
+      while (!failed && cursor < urls.length) {
+        const index = cursor++;
+        const url = urls[index];
+        if (!url.startsWith("data:")) {
+          for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+              const response = await fetch(url, {
+                cache: attempt ? "reload" : "default",
+                signal: AbortSignal.timeout(20000),
+              });
+              if (!response.ok) throw new Error("HTTP " + response.status);
+              const blob = await response.blob();
+              if (!blob.size || blob.type.startsWith("text/")) throw new Error("图片内容无效");
+              urls[index] = await new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve(reader.result);
+                reader.onerror = () => reject(reader.error);
+                reader.readAsDataURL(blob);
+              });
+              break;
+            } catch (error) {
+              if (attempt) {
+                failed ||= index + 1;
+                return;
+              }
+            }
+          }
+        }
+        completed++;
+        if (!failed) updateCourseToolbarStatus(`正在读取课件图片（${completed}/${urls.length}）…`, "info");
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(4, urls.length) }, worker));
+    return failed;
+  }
+
   async function handleCoursePptExport(subId, button) {
     setBusy(button, true, "导出中");
     updateCourseToolbarStatus("正在导出 PPTX，请等待浏览器完成文件写出。", "info");
@@ -1996,6 +2038,12 @@
 
       if (!imageUrls.length) {
         updateCourseToolbarStatus("当前课程未找到可导出的 PPT 图片。", "warning");
+        return;
+      }
+
+      const failedPage = await loadSlideImages(imageUrls);
+      if (failedPage) {
+        updateCourseToolbarStatus(`第 ${failedPage} 页图片读取失败，请稍后重试。`, "warning");
         return;
       }
 
