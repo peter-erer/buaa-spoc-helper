@@ -1771,8 +1771,8 @@
     return target.toString();
   }
 
-  async function getSignedVideoStreams(subId) {
-    const subInfo = await getCourseSubInfo(subId);
+  async function getSignedVideoStreams(subId, info) {
+    const subInfo = info || await getCourseSubInfo(subId);
     const list = Object.values(subInfo?.video_list || {});
     const streams = [];
 
@@ -1820,15 +1820,25 @@
   async function handleCourseVideoPreview(subId, baseName, button) {
     setBusy(button, true, "准备中");
     updateCourseToolbarStatus(`正在生成 ${baseName} 的预览页面。`, "info");
+    let popup;
     try {
-      const streams = await getSignedVideoStreams(subId);
+      popup = window.open("", "_blank");
+      if (!popup) throw new Error("浏览器拦截了视频预览弹窗。");
+      const subInfo = await getCourseSubInfo(subId);
+      const streams = await getSignedVideoStreams(subId, subInfo);
+      if (popup.closed) {
+        updateCourseToolbarStatus("已取消视频预览。", "info");
+        return;
+      }
       if (!streams.length) {
+        popup.close();
         updateCourseToolbarStatus(`未找到 ${baseName} 的可预览视频地址。`, "warning");
         return;
       }
-      openVideoPreviewWindow(baseName, streams);
+      openVideoPreviewWindow(popup, baseName, streams, subId, subInfo);
       updateCourseToolbarStatus(`${baseName} 的预览页面已打开。`, "success");
     } catch (error) {
+      popup?.close();
       console.error(error);
       updateCourseToolbarStatus(`${baseName} 的预览页面打开失败。`, "warning");
     } finally {
@@ -1836,8 +1846,289 @@
     }
   }
 
-  function openVideoPreviewWindow(title, streams) {
+  // Serialized into the preview document. Keep all runtime dependencies local.
+  function initPreview() {
+    const videos = [...document.querySelectorAll("video")];
+    let active = videos[0];
+    let press = null;
+    let slides = [];
+    let selected = -1;
+    let manual = false;
+    const strip = document.querySelector(".strip");
+    const image = document.querySelector(".slide");
+    const status = document.querySelector(".status");
+    const resume = document.querySelector(".resume");
+    const error = document.querySelector(".error");
+
+    function hint(video, text, sticky = false) {
+      const hud = video.parentElement.querySelector(".hud");
+      clearTimeout(hud.timer);
+      hud.textContent = text;
+      hud.hidden = !text;
+      hud.classList.toggle("visible", Boolean(text));
+      if (!sticky && text) hud.timer = setTimeout(() => hud.classList.remove("visible"), 1000);
+    }
+
+    function seek(video, time) {
+      if (video.readyState) video.currentTime = Math.max(0, Math.min(video.duration || Infinity, time));
+    }
+
+    const rates = [-3, -2.5, -2, -1.5, -1, -0.5, 1, 1.5, 2, 2.5, 3];
+    let reverse = null;
+
+    function stopReverse() {
+      if (!reverse) return;
+      clearInterval(reverse.timer);
+      hint(reverse.video, "");
+      reverse = null;
+    }
+
+    function setSpeed(video, rate, paused = false, temporary = false) {
+      stopReverse();
+      if (rate < 0) {
+        // Keep the native player paused. Use its live position so seeks also work in reverse.
+        video.pause();
+        video.playbackRate = 1;
+        hint(video, rate + "x", true);
+        let last = performance.now();
+        const timer = setInterval(() => {
+          const now = performance.now();
+          const target = video.currentTime + rate * (now - last) / 1000;
+          last = now;
+          seek(video, target);
+          if (target <= 0) {
+            stopReverse();
+            hint(video, "Ⅱ 暂停");
+          }
+        }, 80);
+        reverse = { video, rate, timer };
+        return;
+      }
+      video.playbackRate = rate;
+      if (paused) video.pause();
+      else if (video.paused) video.play().catch(() => {
+        if (!reverse && video.paused) hint(video, "已暂停");
+      });
+      hint(video, (temporary ? "▶▶ " : "▶ ") + rate + "x", temporary);
+    }
+
+    function finish(tap = false) {
+      if (!press) return;
+      const { video, direction, timer, held, rate, paused } = press;
+      press = null;
+      clearTimeout(timer);
+      if (held) {
+        setSpeed(video, rate, paused);
+        if (rate > 0) hint(video, "");
+      } else if (tap) {
+        seek(video, video.currentTime + direction * 10);
+        if (!reverse) hint(video, direction > 0 ? "快进 10 秒" : "后退 10 秒");
+      }
+    }
+
+    function startHold() {
+      const { video, direction } = press;
+      press.held = true;
+      press.rate = reverse?.rate ?? video.playbackRate;
+      press.paused = !reverse && video.paused;
+      setSpeed(video, direction * 2, false, true);
+    }
+
+    window.addEventListener("keydown", (event) => {
+      if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || event.isComposing ||
+          event.target.isContentEditable || event.target.matches?.("input, textarea, select")) return;
+      const key = event.key.toLowerCase();
+      if (!["arrowleft", "arrowright", "j", "k", "l", " "].includes(key)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat || !active.readyState) return;
+      const video = active;
+      if (key === "k" || key === " ") {
+        const pause = Boolean(reverse || press?.held || !video.paused);
+        clearTimeout(press?.timer);
+        press = null;
+        if (pause) {
+          stopReverse();
+          video.pause();
+          video.playbackRate = 1;
+          hint(video, "Ⅱ 暂停");
+        } else {
+          setSpeed(video, video.playbackRate);
+        }
+        return;
+      }
+      finish();
+      if (key.startsWith("arrow")) {
+        press = { video, key, direction: key === "arrowleft" ? -1 : 1, timer: setTimeout(startHold, 300) };
+      } else {
+        const rate = reverse?.rate ?? video.playbackRate;
+        const next = key === "l" ? rates.find(r => r > rate) ?? 3 : rates.findLast(r => r < rate) ?? -3;
+        setSpeed(video, next, video.paused && !reverse && next > 0);
+      }
+    }, true);
+    window.addEventListener("keyup", (event) => {
+      if (press?.key === event.key.toLowerCase()) finish(true);
+    }, true);
+    window.addEventListener("blur", () => finish());
+    window.addEventListener("pagehide", () => {
+      finish();
+      stopReverse();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) finish();
+    });
+
+    function timed(slide) {
+      return slide.time != null && Number.isFinite(active.duration) && slide.time < active.duration;
+    }
+
+    function display(index) {
+      if (index !== selected) {
+        strip.children[selected]?.removeAttribute("aria-current");
+        selected = index;
+        const thumb = strip.children[index];
+        thumb.setAttribute("aria-current", "true");
+        if (!manual) strip.scrollLeft = thumb.offsetLeft - (strip.clientWidth - thumb.clientWidth) / 2;
+        error.textContent = "";
+        image.hidden = false;
+        image.src = slides[index].url;
+        image.alt = "第 " + (index + 1) + " 页";
+      }
+      resume.hidden = !manual || !slides.some(timed);
+      const mode = manual ? "手动查看" : timed(slides[index]) ? "同步中" : "仅浏览";
+      const label = (index + 1) + " / " + slides.length + " · " + mode;
+      if (status.textContent !== label) status.textContent = label;
+    }
+
+    function sync() {
+      if (manual || !slides.length) return;
+      let index = 0;
+      let latest = -1;
+      slides.forEach((slide, i) => {
+        if (timed(slide) && slide.time <= active.currentTime && slide.time > latest) {
+          latest = slide.time;
+          index = i;
+        }
+      });
+      display(index);
+    }
+
+    for (const video of videos) {
+      function activate() {
+        if (video === active) return;
+        finish();
+        stopReverse();
+        active = video;
+        if (manual) display(selected);
+        else sync();
+      }
+      video.addEventListener("pointerdown", activate);
+      video.addEventListener("play", () => {
+        if (video.paused) return;
+        if (reverse?.video === video) stopReverse();
+        activate();
+      });
+      for (const name of ["timeupdate", "seeking", "loadedmetadata", "durationchange"]) {
+        video.addEventListener(name, () => {
+          if (video !== active) return;
+          if (manual && name !== "timeupdate") display(selected);
+          else sync();
+        });
+      }
+      const frame = video.parentElement;
+      const button = frame.querySelector(".expand");
+      button.onclick = async () => {
+        activate();
+        try {
+          if (document.fullscreenElement) await document.exitFullscreen();
+          else await frame.requestFullscreen();
+        } catch {
+          hint(video, "当前浏览器无法启用全屏");
+        }
+      };
+      document.addEventListener("fullscreenchange", () => {
+        button.textContent = document.fullscreenElement === frame ? "退出全屏" : "全屏";
+      });
+    }
+
+    resume.onclick = () => {
+      manual = false;
+      sync();
+    };
+    image.onerror = () => {
+      image.hidden = true;
+      error.textContent = "本页图片加载失败，可选择其他页。";
+    };
+    function receive(event) {
+      if (event.origin !== location.origin || event.source !== window.opener ||
+          event.data?.type !== "bsh-slides") return;
+      window.removeEventListener("message", receive);
+      clearTimeout(timeout);
+      slides = event.data.slides || [];
+      if (!slides.length) {
+        status.textContent = event.data.slides ? "本节暂无课件" : "课件加载失败";
+        return;
+      }
+      slides.forEach((slide, index) => {
+        const button = document.createElement("button");
+        const thumb = new Image();
+        thumb.loading = "lazy";
+        thumb.src = slide.url;
+        thumb.alt = "第 " + (index + 1) + " 页";
+        button.append(thumb, String(index + 1));
+        button.onclick = () => {
+          manual = true;
+          display(index);
+        };
+        button.ondblclick = () => {
+          if (!timed(slide)) {
+            error.textContent = "本页暂无有效时间，无法跳转。";
+            return;
+          }
+          manual = false;
+          error.textContent = "";
+          seek(active, slide.time);
+          sync();
+        };
+        strip.append(button);
+      });
+      sync();
+    }
+    const timeout = setTimeout(() => { status.textContent = "课件加载超时"; }, 15000);
+    window.addEventListener("message", receive);
+    window.opener?.postMessage("bsh-preview-ready", location.origin);
+  }
+
+  function previewSlides(response) {
+    const pages = [];
+    for (const item of response.list || []) {
+      try {
+        const data = JSON.parse(item.content);
+        const src = data.pptimgurl || data.pptImgUrl || data.imageUrl || data.url;
+        if (!src) continue;
+        const url = new URL(src, location.href);
+        if (!["https:", "http:"].includes(url.protocol)) continue;
+        const raw = String(item.created_sec ?? "").trim() || item.BeginSec;
+        const time = typeof raw === "number" || (typeof raw === "string" && raw.trim()) ? Number(raw) : NaN;
+        pages.push({ url: url.href, time: Number.isFinite(time) && time >= 0 ? time : null });
+      } catch {
+        // Ignore malformed slides without blocking the video.
+      }
+    }
+    const times = pages.map((page) => page.time).filter((time) => time !== null);
+    const seen = new Set();
+    const duplicates = new Set();
+    for (const time of times) {
+      if (seen.has(time)) duplicates.add(time);
+      seen.add(time);
+    }
+    for (const page of pages) if (duplicates.has(page.time)) page.time = null;
+    return pages;
+  }
+
+  function openVideoPreviewWindow(popup, title, streams, subId, subInfo) {
     const html = `
+      <!doctype html>
       <html lang="zh-CN">
         <head>
           <meta charset="UTF-8">
@@ -1867,111 +2158,94 @@
               font-size: 18px;
               font-weight: 600;
             }
-            video {
-              width: 100%;
-              max-width: 1200px;
-              border-radius: 14px;
-              background: black;
-            }
             .stream-url {
               margin-top: 10px;
               color: rgba(248,250,252,0.75);
               font-size: 12px;
               word-break: break-all;
             }
-            .shortcut-hint {
-              position: fixed;
-              bottom: 24px;
-              right: 24px;
-              padding: 10px 16px;
-              border-radius: 12px;
-              background: rgba(255,255,255,0.08);
-              border: 1px solid rgba(255,255,255,0.12);
-              font-size: 13px;
-              color: rgba(248,250,252,0.6);
-              pointer-events: none;
+            body { max-width: 1200px; margin: auto; font-family: system-ui, sans-serif; }
+            .frame { position: relative; background: black; border-radius: 14px; overflow: hidden; }
+            video { display: block; width: 100%; max-height: 70vh; }
+            .frame:fullscreen video { height: 100%; max-height: none; }
+            button {
+              color: inherit; border: 1px solid #ffffff26; border-radius: 9px;
+              background: #203047; padding: 7px 12px; cursor: pointer;
             }
+            button:hover { background: #364860; }
+            .expand { position: absolute; right: 12px; top: 12px; background: #101520b3; }
+            .hud {
+              position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+              background: #14141ab8; backdrop-filter: blur(18px); color: white;
+              padding: 18px 26px; font-size: 24px; font-weight: 600; border-radius: 18px;
+              pointer-events: none; opacity: 0; transition: opacity .18s;
+            }
+            .hud.visible { opacity: 1; }
+            .shortcut-hint, .status { font-size: 14px; line-height: 1.8; color: #bfd0e5; }
+            .shortcut-hint { margin-bottom: 16px; }
+            .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; min-height: 38px; }
+            .resume { margin-left: auto; }
+            .slide { width: 100%; aspect-ratio: 16 / 9; max-height: 68vh; object-fit: contain; margin-top: 10px; }
+            .strip { display: flex; position: relative; gap: 10px; overflow-x: auto; padding: 10px 0; }
+            .strip button { flex: none; padding: 4px; color: #c5d6ea; border: 2px solid transparent; }
+            .strip img { display: block; width: 112px; height: 68px; object-fit: contain; margin-bottom: 4px; }
+            .strip [aria-current] { border-color: #73d4ff; color: white; }
+            .error { color: #ffcf9c; }
           </style>
         </head>
         <body>
           <div class="page-title">${escapeHtml(title)}</div>
-          ${streams
-            .map(
-              (stream) => `
-                <section class="stream-card">
-                  <div class="stream-title">${escapeHtml(stream.label)}</div>
-                  <video controls preload="metadata" src="${escapeHtml(stream.url)}"></video>
-                  <div class="stream-url">${escapeHtml(stream.url)}</div>
-                </section>
-              `
-            )
-            .join("")}
-          <div class="shortcut-hint">快捷键：← 后退 10s | → 快进 10s</div>
-          <script>
-            (function () {
-              let activeVideo = null;
-
-              const pickVideo = () => {
-                const videos = Array.from(document.querySelectorAll('video'));
-                if (!videos.length) return null;
-                if (activeVideo && videos.includes(activeVideo)) return activeVideo;
-                return videos.find((v) => !v.paused) || videos[0];
-              };
-
-              const seekBy = (offset) => {
-                const video = pickVideo();
-                if (!video) return;
-                const maxDuration = Number.isFinite(video.duration) ? video.duration : Number.MAX_SAFE_INTEGER;
-                const next = Math.max(0, Math.min(maxDuration, (video.currentTime || 0) + offset));
-                video.currentTime = next;
-              };
-
-              document.querySelectorAll('video').forEach((video) => {
-                video.addEventListener('pointerdown', () => {
-                  activeVideo = video;
-                });
-                video.addEventListener('play', () => {
-                  activeVideo = video;
-                });
-              });
-
-              const onKeyDown = (event) => {
-                const tag = (event.target && event.target.tagName) ? event.target.tagName.toUpperCase() : '';
-                if (tag === 'INPUT' || tag === 'TEXTAREA' || (event.target && event.target.isContentEditable)) {
-                  return;
-                }
-
-                if (event.key === 'ArrowRight') {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  seekBy(10);
-                } else if (event.key === 'ArrowLeft') {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  seekBy(-10);
-                }
-              };
-
-              document.addEventListener('keydown', onKeyDown, true);
-              window.addEventListener('keydown', onKeyDown, true);
-
-              window.addEventListener('load', () => {
-                try {
-                  document.body.focus();
-                } catch (error) {
-                  // ignore
-                }
-              });
-            })();
-          </script>
+          <div class="shortcut-hint">← → 跳转 10 秒 · 长按 2× 快退 / 快进　 J 减速 / 倒放　 K 或空格 播放 / 暂停　 L 加速 / 正放</div>
+          ${streams.map((stream) => `
+            <section class="stream-card">
+              <div class="stream-title">${escapeHtml(stream.label)}</div>
+              <div class="frame">
+                <video controls playsinline preload="metadata" src="${escapeHtml(stream.url)}"></video>
+                <button class="expand">全屏</button>
+                <div class="hud" role="status" hidden></div>
+              </div>
+              <div class="stream-url">${escapeHtml(stream.url)}</div>
+            </section>
+          `).join("")}
+          <section class="stream-card">
+            <div class="bar">
+              <strong>课程课件</strong>
+              <span class="status">正在加载课件…</span>
+              <button class="resume" hidden>恢复同步</button>
+            </div>
+            <img class="slide" hidden>
+            <div class="error" role="status"></div>
+            <div class="strip"></div>
+            <div class="shortcut-hint">单击查看 · 双击跳转到对应讲解时间</div>
+          </section>
+          <script>(${initPreview.toString()})();</script>
         </body>
       </html>
     `;
 
-    const popup = openHtmlInPopup(html);
-    if (!popup) {
-      throw new Error("浏览器拦截了视频预览弹窗。");
+    const blobUrl = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
+    function cleanup() {
+      window.removeEventListener("message", ready);
+      URL.revokeObjectURL(blobUrl);
+      clearTimeout(timer);
     }
+    async function ready(event) {
+      if (event.origin !== location.origin || event.source !== popup || event.data !== "bsh-preview-ready") return;
+      cleanup();
+      const slides = await getCourseSlides(subId, subInfo).then(previewSlides).catch(() => null);
+      if (!popup.closed) popup.postMessage({ type: "bsh-slides", slides }, location.origin);
+    }
+    const timer = setTimeout(cleanup, 60000);
+    window.addEventListener("message", ready);
+    popup.location.replace(blobUrl);
+  }
+
+  function getCourseSlides(subId, subInfo) {
+    return courseApiGet(
+      `https://classroom.msa.buaa.edu.cn/pptnote/v1/schedule/search-ppt?course_id=${encodeURIComponent(
+        state.courseDetail.courseId
+      )}&sub_id=${encodeURIComponent(subId)}&resource_guid=${encodeURIComponent(subInfo.resource_guid || "")}`
+    );
   }
 
   // Bound parallel requests and finish reading images before PptxGenJS writes the file.
@@ -2021,11 +2295,7 @@
     updateCourseToolbarStatus("正在导出 PPTX，请等待浏览器完成文件写出。", "info");
     try {
       const subInfo = await getCourseSubInfo(subId);
-      const pptResponse = await courseApiGet(
-        `https://classroom.msa.buaa.edu.cn/pptnote/v1/schedule/search-ppt?course_id=${encodeURIComponent(
-          state.courseDetail.courseId
-        )}&sub_id=${encodeURIComponent(subId)}&resource_guid=${encodeURIComponent(subInfo.resource_guid || "")}`
-      );
+      const pptResponse = await getCourseSlides(subId, subInfo);
       const imageUrls = (pptResponse.list || [])
         .map((item) => {
           try {
